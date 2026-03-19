@@ -1,5 +1,6 @@
 import base64
 import gzip
+import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Dict, Iterable, Optional, Tuple
@@ -12,6 +13,8 @@ from torch import Tensor, nn
 from .decoding import decode as decode_function
 from .decoding import detect_language as detect_language_function
 from .transcribe import transcribe as transcribe_function
+
+logger = logging.getLogger(__name__)
 
 try:
     from torch.nn.functional import scaled_dot_product_attention
@@ -309,6 +312,16 @@ class TextDecoder(nn.Module):
             first_self_attn_key = self.blocks[0].attn.key_cache_id
             if first_self_attn_key in kv_cache:
                 offset = kv_cache[first_self_attn_key].shape[1]
+
+        max_pos = self.positional_embedding.shape[0]
+        if offset + x.shape[-1] > max_pos:
+            logger.warning(
+                "KV cache offset %d + token len %d exceeds positional embedding "
+                "size %d; resetting cache", offset, x.shape[-1], max_pos,
+            )
+            if kv_cache is not None:
+                kv_cache.clear()
+            offset = 0
 
         x = (
             self.token_embedding(x)

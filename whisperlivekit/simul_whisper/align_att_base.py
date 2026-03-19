@@ -193,87 +193,90 @@ class AlignAttBase(ABC):
         tokens_produced = 0
         most_attended_frame = None
 
-        while not completed and current_tokens.shape[1] < self.max_text_len:
-            tokens_produced += 1
-            if tokens_produced > max_tokens:
-                logger.warning(
-                    f"[Loop Detection] Too many tokens ({tokens_produced}) "
-                    f"for {audio_duration_s:.2f}s audio. Breaking."
-                )
-                current_tokens = current_tokens[:, :token_len_before]
-                break
-
-            tokens_for_logits = current_tokens if new_segment else current_tokens[:, -1:]
-            logits, cross_attns = self._get_logits_and_cross_attn(
-                tokens_for_logits, encoder_feature
-            )
-            self._evaluate(logits)
-
-            accumulated_cross_attns.append(cross_attns)
-            if len(accumulated_cross_attns) > 16:
-                accumulated_cross_attns = accumulated_cross_attns[-16:]
-
-            if new_segment and self._check_no_speech(logits):
-                break
-
-            logits = logits[:, -1, :]
-
-            if new_segment:
-                logits = self._suppress_blank_tokens(logits)
-            new_segment = False
-
-            logits = self._apply_token_suppression(logits)
-            logits = self._apply_dry_penalty(logits, current_tokens)
-            current_tokens, completed = self._update_tokens(
-                current_tokens, logits, sum_logprobs
-            )
-            self._evaluate(current_tokens)
-
-            logger.debug(f"Decoding completed: {completed}")
-            self.debug_print_tokens(current_tokens)
-
-            attn = self._process_cross_attention(accumulated_cross_attns, content_mel_len)
-            frames_list, most_attended_frame = self._get_attended_frames(attn)
-
-            absolute_timestamps = [
-                (frame * 0.02 + self.state.cumulative_time_offset)
-                for frame in frames_list
-            ]
-            l_absolute_timestamps.append(absolute_timestamps[0])
-            logger.debug(f"Absolute timestamps: {absolute_timestamps}")
-
-            if completed:
-                current_tokens = current_tokens[:, :-1]
-                break
-
-            # Rewind check
-            if (
-                not is_last
-                and self.state.last_attend_frame - most_attended_frame
-                > self.cfg.rewind_threshold
-            ):
-                if current_tokens.shape[1] > 1 and self._is_special_token(current_tokens):
-                    logger.debug("omit rewinding from special tokens")
-                    self.state.last_attend_frame = most_attended_frame
-                else:
-                    logger.debug(
-                        f"[rewind detected] current: {most_attended_frame}, "
-                        f"last: {self.state.last_attend_frame}"
+        try:
+            while not completed and current_tokens.shape[1] < self.max_text_len:
+                tokens_produced += 1
+                if tokens_produced > max_tokens:
+                    logger.warning(
+                        f"[Loop Detection] Too many tokens ({tokens_produced}) "
+                        f"for {audio_duration_s:.2f}s audio. Breaking."
                     )
-                    self.state.last_attend_frame = -self.cfg.rewind_threshold
-                    current_tokens = self._rewind_tokens()
+                    current_tokens = current_tokens[:, :token_len_before]
                     break
-            else:
-                self.state.last_attend_frame = most_attended_frame
 
-            if content_mel_len - most_attended_frame <= (
-                4 if is_last else self.cfg.frame_threshold
-            ):
-                logger.debug(
-                    f"attention reaches the end: {most_attended_frame}/{content_mel_len}"
+                tokens_for_logits = current_tokens if new_segment else current_tokens[:, -1:]
+                logits, cross_attns = self._get_logits_and_cross_attn(
+                    tokens_for_logits, encoder_feature
                 )
-                current_tokens = current_tokens[:, :-1]
-                break
+                self._evaluate(logits)
+
+                accumulated_cross_attns.append(cross_attns)
+                if len(accumulated_cross_attns) > 16:
+                    accumulated_cross_attns = accumulated_cross_attns[-16:]
+
+                if new_segment and self._check_no_speech(logits):
+                    break
+
+                logits = logits[:, -1, :]
+
+                if new_segment:
+                    logits = self._suppress_blank_tokens(logits)
+                new_segment = False
+
+                logits = self._apply_token_suppression(logits)
+                logits = self._apply_dry_penalty(logits, current_tokens)
+                current_tokens, completed = self._update_tokens(
+                    current_tokens, logits, sum_logprobs
+                )
+                self._evaluate(current_tokens)
+
+                logger.debug(f"Decoding completed: {completed}")
+                self.debug_print_tokens(current_tokens)
+
+                attn = self._process_cross_attention(accumulated_cross_attns, content_mel_len)
+                frames_list, most_attended_frame = self._get_attended_frames(attn)
+
+                absolute_timestamps = [
+                    (frame * 0.02 + self.state.cumulative_time_offset)
+                    for frame in frames_list
+                ]
+                l_absolute_timestamps.append(absolute_timestamps[0])
+                logger.debug(f"Absolute timestamps: {absolute_timestamps}")
+
+                if completed:
+                    current_tokens = current_tokens[:, :-1]
+                    break
+
+                # Rewind check
+                if (
+                    not is_last
+                    and self.state.last_attend_frame - most_attended_frame
+                    > self.cfg.rewind_threshold
+                ):
+                    if current_tokens.shape[1] > 1 and self._is_special_token(current_tokens):
+                        logger.debug("omit rewinding from special tokens")
+                        self.state.last_attend_frame = most_attended_frame
+                    else:
+                        logger.debug(
+                            f"[rewind detected] current: {most_attended_frame}, "
+                            f"last: {self.state.last_attend_frame}"
+                        )
+                        self.state.last_attend_frame = -self.cfg.rewind_threshold
+                        current_tokens = self._rewind_tokens()
+                        break
+                else:
+                    self.state.last_attend_frame = most_attended_frame
+
+                if content_mel_len - most_attended_frame <= (
+                    4 if is_last else self.cfg.frame_threshold
+                ):
+                    logger.debug(
+                        f"attention reaches the end: {most_attended_frame}/{content_mel_len}"
+                    )
+                    current_tokens = current_tokens[:, :-1]
+                    break
+        finally:
+            self._clean_cache()
 
         # Post-decode: split tokens and build timestamped words
         tokens_to_split = self._tokens_to_list(current_tokens, token_len_before)
@@ -291,8 +294,6 @@ class AlignAttBase(ABC):
         new_tokens_tensor = self._make_new_tokens_tensor(new_hypothesis)
         self.state.tokens.append(new_tokens_tensor)
         logger.info(f"Output: {self.tokenizer.decode(new_hypothesis)}")
-
-        self._clean_cache()
 
         if len(l_absolute_timestamps) >= 2 and self.state.first_timestamp is None:
             self.state.first_timestamp = l_absolute_timestamps[0]
