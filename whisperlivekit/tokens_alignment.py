@@ -19,6 +19,7 @@ class TokensAlignment:
     def __init__(self, state: Any, args: Any, sep: Optional[str]) -> None:
         self.state = state
         self.diarization = args.diarization
+        self.max_segment_duration: float = getattr(args, 'max_segment_duration', 0.0)
 
         self.all_tokens: List[ASRToken] = []
         self.all_diarization_segments: List[SpeakerSegment] = []
@@ -204,10 +205,16 @@ class TokensAlignment:
         if punctuation_segments:
             segments = [punctuation_segments[0]]
             for segment in punctuation_segments[1:]:
-                if segment.speaker == segments[-1].speaker:
-                    if segments[-1].text:
-                        segments[-1].text += segment.text
-                    segments[-1].end = segment.end
+                last = segments[-1]
+                same_speaker = (segment.speaker == last.speaker)
+                would_exceed_max = (
+                    self.max_segment_duration > 0
+                    and segment.end - last.start > self.max_segment_duration
+                )
+                if same_speaker and not would_exceed_max:
+                    if last.text:
+                        last.text += segment.text
+                    last.end = segment.end
                 else:
                     segments.append(segment)
 

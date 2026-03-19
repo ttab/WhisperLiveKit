@@ -84,15 +84,22 @@ class SortformerDiarization:
             raise
 
 class SortformerDiarizationOnline:
-    def __init__(self, shared_model, sample_rate: int = 16000):
+    def __init__(self, shared_model, sample_rate: int = 16000,
+                 temperature: float = 1.0, switch_threshold: float = 0.0):
         """
         Initialize the streaming Sortformer diarization system.
 
         Args:
             sample_rate: Audio sample rate (default: 16000)
-            model_name: Pre-trained model name (default: "nvidia/diar_streaming_sortformer_4spk-v2")
+            temperature: Temperature scaling for speaker predictions. Higher values
+                flatten the distribution, making speaker switches more likely.
+            switch_threshold: If > 0, switch to a non-current speaker when its
+                probability is within this ratio of the current speaker's probability.
+                E.g. 0.8 means switch when alternative >= 80% of current. 0 = pure argmax.
         """
         self.sample_rate = sample_rate
+        self.temperature = temperature
+        self.switch_threshold = switch_threshold
         self.diarization_segments = []
         self.diar_segments = []
         self.buffer_audio = np.array([], dtype=np.float32)
@@ -230,13 +237,24 @@ class SortformerDiarizationOnline:
     def _process_predictions(self):
         """Process model predictions and convert to speaker segments."""
         preds_np = self.total_preds[0].cpu().numpy()
-        active_speakers = np.argmax(preds_np, axis=1)
+
+        if self.temperature != 1.0 and self.temperature > 0:
+            # Apply temperature scaling to logits before picking speakers.
+            # scipy.special.softmax equivalent inline to avoid extra dependency.
+            scaled = preds_np / self.temperature
+            exp_scaled = np.exp(scaled - np.max(scaled, axis=1, keepdims=True))
+            probs = exp_scaled / exp_scaled.sum(axis=1, keepdims=True)
+        else:
+            probs = preds_np
+
+        active_speakers = np.argmax(probs, axis=1)
 
         if self._len_prediction is None:
-            self._len_prediction = len(active_speakers) #12
+            self._len_prediction = len(active_speakers)  # 12
 
         frame_duration = self.chunk_duration_seconds / self._len_prediction
         current_chunk_preds = active_speakers[-self._len_prediction:]
+        current_chunk_probs = probs[-self._len_prediction:]
 
         new_segments = []
 
@@ -244,9 +262,27 @@ class SortformerDiarizationOnline:
             base_time = self._chunk_index * self.chunk_duration_seconds + self.global_time_offset
             current_spk = current_chunk_preds[0]
             start_time = round(base_time, 2)
-            for idx, spk in enumerate(current_chunk_preds):
+            for idx in range(len(current_chunk_preds)):
+                spk = current_chunk_preds[idx]
                 current_time = round(base_time + idx * frame_duration, 2)
-                if spk != current_spk:
+
+                should_switch = (spk != current_spk)
+
+                # Apply switch threshold: if a non-current speaker is close enough
+                # in probability to the current one, prefer switching.
+                if not should_switch and self.switch_threshold > 0 and idx > 0:
+                    frame_probs = current_chunk_probs[idx]
+                    current_spk_prob = frame_probs[current_spk]
+                    # Find the best alternative speaker
+                    alt_probs = frame_probs.copy()
+                    alt_probs[current_spk] = -np.inf
+                    best_alt = np.argmax(alt_probs)
+                    best_alt_prob = frame_probs[best_alt]
+                    if current_spk_prob > 0 and best_alt_prob / current_spk_prob >= self.switch_threshold:
+                        should_switch = True
+                        spk = best_alt
+
+                if should_switch:
                     new_segments.append(SpeakerSegment(
                         speaker=current_spk,
                         start=start_time,
@@ -256,10 +292,10 @@ class SortformerDiarizationOnline:
                     current_spk = spk
             new_segments.append(
                 SpeakerSegment(
-                        speaker=current_spk,
-                        start=start_time,
-                        end=current_time
-            )
+                    speaker=current_spk,
+                    start=start_time,
+                    end=current_time
+                )
             )
         return new_segments
 

@@ -68,6 +68,18 @@ class WhisperLiveKitConfig:
     segmentation_model: str = "pyannote/segmentation-3.0"
     embedding_model: str = "pyannote/embedding"
 
+    # Diarization (sortformer) tuning
+    # Temperature applied to logits before argmax. Higher = more willing to switch speakers.
+    diarization_temperature: float = 1.0
+    # If a non-current speaker's probability is within this ratio of the current speaker's,
+    # switch. E.g. 0.8 means switch when alternative >= 80% of current speaker's probability.
+    # 0.0 disables (pure argmax).
+    diarization_switch_threshold: float = 0.0
+
+    # Text chunking
+    # Maximum duration (seconds) for a single output segment. 0 = unlimited.
+    max_segment_duration: float = 15.0
+
     # Translation
     nllb_backend: str = "transformers"
     nllb_size: str = "600M"
